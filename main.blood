@@ -1,0 +1,112 @@
+// Byte-level GPT-2 BPE encoder for ASCII text.
+// Usage: tokenizer ranks.txt corpus.txt
+// ranks.txt: 256 lines (token id of each byte), then "left right merged" lines.
+
+fn is_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 11 || c == 12 }
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn class_of(c: u8) -> u8 {
+    if is_space(c) { 0 } else if is_letter(c) { 1 } else if is_digit(c) { 2 } else { 3 }
+}
+
+// End of the pre-token that starts at i (GPT-2 split rule).
+fn next_end(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if s.byte(i) == '\'' && i + 1 < n {
+        let a = s.byte(i + 1)
+        if a == 's' || a == 't' || a == 'm' || a == 'd' { return i + 2 }
+        if i + 2 < n {
+            let b = s.byte(i + 2)
+            if (a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l') { return i + 3 }
+        }
+    }
+    let j = i
+    if s.byte(i) == ' ' && i + 1 < n && !is_space(s.byte(i + 1)) { j = i + 1 }
+    let kind = class_of(s.byte(j))
+    if kind != 0 {
+        while j < n && class_of(s.byte(j)) == kind { j += 1 }
+        return j
+    }
+    while j < n && is_space(s.byte(j)) { j += 1 }
+    // Leave the last space to prefix the next word.
+    if j < n && j - i > 1 { j - 1 } else { j }
+}
+
+// Apply the lowest-ranked merge until none is left.
+fn merge_all(mut parts: Vec<u64>, merges: Map<u64, u64>) {
+    while parts.len() > 1 {
+        let best: u64 = std.u64.MAX
+        for i in 0..parts.len() - 1 {
+            if merges.lookup(parts[i] * 65536 + parts[i + 1]) is .Some(id) {
+                if id < best { best = id }
+            }
+        }
+        if best == std.u64.MAX { return }
+        let r: u64 = 0
+        let w: u64 = 0
+        while r < parts.len() {
+            let x = parts[r]
+            let step: u64 = 1
+            if r + 1 < parts.len() {
+                if merges.lookup(x * 65536 + parts[r + 1]) is .Some(id) {
+                    if id == best {
+                        x = best
+                        step = 2
+                    }
+                }
+            }
+            parts[w] = x
+            w += 1
+            r += step
+        }
+        while parts.len() > w { let _ = parts.pop() ?? 0 }
+    }
+}
+
+fn encode(s: str, bytes: Vec<u64>, merges: Map<u64, u64>, mut out: Vec<u64>) {
+    let parts: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let end = next_end(s, i)
+        parts.clear()
+        for k in i..end { parts.push(bytes[s.byte(k).to_u64()]) }
+        merge_all(mut parts, merges)
+        for k in 0..parts.len() { out.push(parts[k]) }
+        i = end
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let table = std.sys.Fs.read_text(args[0])?
+        let text = std.sys.Fs.read_text(args[1])?
+
+        let bytes: Vec<u64> = []
+        let merges: Map<u64, u64> = Map.new()
+        for line in table.lines() {
+            let f = line.split(" ")
+            if f.len() == 1 {
+                bytes.push(std.num.parse_u64(f[0])?)
+            } else {
+                let a = std.num.parse_u64(f[0])?
+                let b = std.num.parse_u64(f[1])?
+                merges.insert(a * 65536 + b, std.num.parse_u64(f[2])?)
+            }
+        }
+
+        let best: u64 = std.u64.MAX
+        let out: Vec<u64> = []
+        for _ in 0..5u64 {
+            out.clear()
+            let timer = std.time.Timer.start()
+            encode(text, bytes, merges, mut out)
+            let ns = timer.elapsed_ns()
+            if ns < best { best = ns }
+        }
+        let sum: u64 = 0
+        for k in 0..out.len() { sum += out[k] }
+        std.sys.Stdio.write_out("tokens=${out.len()} id_sum=$sum best_ns=$best bytes=${text.len()}\n")?
+    }
+}
